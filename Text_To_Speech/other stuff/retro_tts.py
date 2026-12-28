@@ -1,5 +1,6 @@
 import array
 import ctypes
+import html
 import json
 import os
 import re
@@ -226,15 +227,48 @@ def create_freeze_audio(source_path, output_path, position_ms):
         output.writeframes(section * 2)
 
 
-def build_speech_word_timings(text, duration_ms, settings):
-    words = list(re.finditer(r"\w+(?:['’-]\w+)*", text, re.UNICODE))
+def build_speech_word_timings(text, duration_ms, settings, ssml=False):
+    source_offsets = None
+    if ssml:
+        speech_parts = []
+        source_offsets = []
+        cursor = 0
+        for tag in re.finditer(r"<(?:[^\"'>]|\"[^\"]*\"|'[^']*')*>", text):
+            speech_parts.append(text[cursor : tag.start()])
+            source_offsets.extend(range(cursor, tag.start()))
+            cursor = tag.end()
+        speech_parts.append(text[cursor:])
+        source_offsets.extend(range(cursor, len(text)))
+        speech_text = "".join(speech_parts)
+        words = [
+            word
+            for word in re.finditer(
+                r"(?<![\w&])\w+(?:['’-]\w+)*(?![\w;])",
+                speech_text,
+                re.UNICODE,
+            )
+        ]
+    else:
+        speech_text = text
+        words = list(re.finditer(r"\w+(?:['’-]\w+)*", speech_text, re.UNICODE))
     if not words or duration_ms <= 0:
         return []
 
+    word_positions = [
+        (
+            source_offsets[word.start()]
+            if source_offsets is not None
+            else word.start(),
+            source_offsets[word.end() - 1] + 1
+            if source_offsets is not None
+            else word.end(),
+        )
+        for word in words
+    ]
     speed = max(1, settings["speed"])
     syllable_ms = 60000 / (speed * 1.5)
     word_gap_ms = settings["word_gap"] * 10
-    leading_gap = len(re.findall(r"\s+", text[: words[0].start()])) * word_gap_ms
+    leading_gap = len(re.findall(r"\s+", speech_text[: words[0].start()])) * word_gap_ms
     segments = []
     total_weight = leading_gap
 
@@ -249,8 +283,10 @@ def build_speech_word_timings(text, duration_ms, settings):
             syllables -= 1
         word_weight = max(1, syllables) * syllable_ms
 
-        next_start = words[index + 1].start() if index + 1 < len(words) else len(text)
-        separator = text[word.end() : next_start]
+        next_start = (
+            words[index + 1].start() if index + 1 < len(words) else len(speech_text)
+        )
+        separator = speech_text[word.end() : next_start]
         pause_weight = len(re.findall(r"\s+", separator)) * word_gap_ms
         if re.search(r"[.!?]", separator):
             pause_weight += 180
@@ -259,7 +295,8 @@ def build_speech_word_timings(text, duration_ms, settings):
         elif re.search(r"[—–]", separator):
             pause_weight += 120
 
-        segments.append((word, word_weight, pause_weight))
+        word_start, word_end = word_positions[index]
+        segments.append((word_start, word_end, word_weight, pause_weight))
         total_weight += word_weight + pause_weight
 
     if total_weight <= 0:
@@ -268,12 +305,265 @@ def build_speech_word_timings(text, duration_ms, settings):
     scale = duration_ms / total_weight
     cursor = leading_gap
     timings = []
-    for word, word_weight, pause_weight in segments:
+    for word_start, word_end, word_weight, pause_weight in segments:
         start_ms = cursor * scale
         cursor += word_weight
-        timings.append((start_ms, cursor * scale, word.start(), word.end()))
+        timings.append((start_ms, cursor * scale, word_start, word_end))
         cursor += pause_weight
     return timings
+
+
+def build_ssml_reading_text(text):
+    display_parts = []
+    source_to_display = [0] * (len(text) + 1)
+    display_length = 0
+    cursor = 0
+    token_pattern = re.compile(
+        r"<(?:[^\"'>]|\"[^\"]*\"|'[^']*')*>|"
+        r"&(?:#(?:x[0-9a-fA-F]+|\d+)|[a-zA-Z][a-zA-Z0-9]+);"
+    )
+
+    for token in token_pattern.finditer(text):
+        for source_index in range(cursor, token.start()):
+            source_to_display[source_index] = display_length
+            display_parts.append(text[source_index])
+            display_length += 1
+            source_to_display[source_index + 1] = display_length
+
+        if token.group().startswith("<"):
+            for source_index in range(token.start(), token.end() + 1):
+                source_to_display[source_index] = display_length
+            tag = re.match(r"</?\s*([\w:.-]+)", token.group())
+            if (
+                tag is not None
+                and tag.group(1).lower() in {"break", "br", "p", "s"}
+                and display_parts
+                and not display_parts[-1][-1].isspace()
+            ):
+                display_parts.append("\n")
+                display_length += 1
+                source_to_display[token.end()] = display_length
+        else:
+            entity = html.unescape(token.group())
+            source_to_display[token.start()] = display_length
+            display_parts.append(entity)
+            display_length += len(entity)
+            for source_index in range(token.start() + 1, token.end()):
+                source_to_display[source_index] = source_to_display[token.start()]
+            source_to_display[token.end()] = display_length
+        cursor = token.end()
+
+    for source_index in range(cursor, len(text)):
+        source_to_display[source_index] = display_length
+        display_parts.append(text[source_index])
+        display_length += 1
+        source_to_display[source_index + 1] = display_length
+
+    return "".join(display_parts), source_to_display
+
+
+def build_espeak_word_timings(
+    espeak_path, text, voice, settings, duration_ms, custom_options=None
+):
+    library_path = Path(espeak_path).with_name("libespeak-ng.dll")
+    if not library_path.is_file():
+        return None
+
+    class EventId(ctypes.Union):
+        _fields_ = [
+            ("number", ctypes.c_int),
+            ("name", ctypes.c_char_p),
+            ("string", ctypes.c_char * 8),
+        ]
+
+    class Event(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("unique_identifier", ctypes.c_uint),
+            ("text_position", ctypes.c_int),
+            ("length", ctypes.c_int),
+            ("audio_position", ctypes.c_int),
+            ("sample", ctypes.c_int),
+            ("user_data", ctypes.c_void_p),
+            ("id", EventId),
+        ]
+
+    callback_type = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_short),
+        ctypes.c_int,
+        ctypes.POINTER(Event),
+    )
+    word_events = []
+
+    @callback_type
+    def collect_word_events(_samples, _sample_count, events):
+        if events:
+            index = 0
+            while True:
+                event = events[index]
+                if event.type == 0:
+                    break
+                if event.type == 1:
+                    word_events.append(
+                        (event.audio_position, event.text_position, event.length)
+                    )
+                index += 1
+        return 0
+
+    dll_directory = os.add_dll_directory(str(library_path.parent))
+    try:
+        library = ctypes.WinDLL(str(library_path))
+        library.espeak_Initialize.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+        ]
+        library.espeak_Initialize.restype = ctypes.c_int
+        library.espeak_SetSynthCallback.argtypes = [callback_type]
+        library.espeak_SetVoiceByName.argtypes = [ctypes.c_char_p]
+        library.espeak_SetVoiceByName.restype = ctypes.c_int
+        library.espeak_SetParameter.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        library.espeak_SetParameter.restype = ctypes.c_int
+        library.espeak_SetPunctuationList.argtypes = [ctypes.c_wchar_p]
+        library.espeak_SetPunctuationList.restype = ctypes.c_int
+        library.espeak_Synth.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.c_void_p,
+        ]
+        library.espeak_Synth.restype = ctypes.c_int
+        library.espeak_Terminate.restype = ctypes.c_int
+
+        data_path = os.path.dirname(os.path.abspath(espeak_path))
+        sample_rate = library.espeak_Initialize(2, 0, os.fsencode(data_path), 0)
+        if sample_rate <= 0:
+            raise RuntimeError("Could not initialize eSpeak word timing.")
+        try:
+            if library.espeak_SetVoiceByName(voice.encode("utf-8")) != 0:
+                raise RuntimeError(f"Could not select eSpeak voice '{voice}'.")
+            parameters = [
+                (1, settings["speed"]),
+                (2, settings["volume"]),
+                (3, settings["pitch"]),
+                (4, settings["inflection"]),
+                (7, settings["word_gap"]),
+            ]
+            if custom_options is not None:
+                if custom_options["capitals"]:
+                    parameters.append((6, custom_options["capitals"]))
+                parameters.extend(
+                    [
+                        (13, custom_options["line_length"]),
+                        (10, custom_options["ssml_break"]),
+                    ]
+                )
+                punctuation_mode = custom_options["punctuation_mode"]
+                if punctuation_mode == "All":
+                    parameters.append((5, 1))
+                elif punctuation_mode == "Custom characters":
+                    parameters.append((5, 2))
+                    if (
+                        library.espeak_SetPunctuationList(
+                            custom_options["punctuation_chars"]
+                        )
+                        != 0
+                    ):
+                        return None
+            for parameter, value in parameters:
+                if library.espeak_SetParameter(parameter, value, 0) != 0:
+                    return None
+
+            flags = 1
+            if custom_options is not None and custom_options["ssml"]:
+                flags |= 0x10
+            if custom_options is None or not custom_options["no_final_pause"]:
+                flags |= 0x1000
+            library.espeak_SetSynthCallback(collect_word_events)
+            encoded_text = text.encode("utf-8")
+            text_buffer = ctypes.create_string_buffer(encoded_text + b"\0")
+            unique_identifier = ctypes.c_uint()
+            result = library.espeak_Synth(
+                text_buffer,
+                len(encoded_text) + 1,
+                0,
+                1,
+                0,
+                flags,
+                ctypes.byref(unique_identifier),
+                None,
+            )
+            if result != 0:
+                raise RuntimeError("Could not retrieve eSpeak word timings.")
+        finally:
+            library.espeak_Terminate()
+    finally:
+        dll_directory.close()
+
+    if custom_options is not None and custom_options["ssml"]:
+        source_words = []
+        cursor = 0
+        word_pattern = re.compile(r"(?<![\w&])\w+(?:['’-]\w+)*(?![\w;])", re.UNICODE)
+        for tag in re.finditer(r"<(?:[^\"'>]|\"[^\"]*\"|'[^']*')*>", text):
+            source_words.extend(
+                (cursor + word.start(), cursor + word.end())
+                for word in word_pattern.finditer(text[cursor : tag.start()])
+            )
+            cursor = tag.end()
+        source_words.extend(
+            (cursor + word.start(), cursor + word.end())
+            for word in word_pattern.finditer(text[cursor:])
+        )
+    else:
+        source_words = [
+            (word.start(), word.end())
+            for word in re.finditer(r"\w+(?:['’-]\w+)*", text, re.UNICODE)
+        ]
+
+    words = []
+    for audio_position, position, length in word_events:
+        if not 1 <= position <= len(text):
+            continue
+        event_start = position - 1
+        event_end = event_start + length
+        overlapping_words = [
+            word
+            for word in source_words
+            if word[0] < event_end and word[1] > event_start
+        ]
+        if not overlapping_words and length == 0:
+            source_word = next(
+                (word for word in source_words if word[0] <= event_start < word[1]),
+                None,
+            )
+            overlapping_words = [source_word] if source_word is not None else []
+        if overlapping_words:
+            words.append(
+                (
+                    overlapping_words[0][0],
+                    overlapping_words[-1][1],
+                    audio_position,
+                )
+            )
+    return [
+        (
+            audio_position,
+            words[index + 1][2] if index + 1 < len(words) else duration_ms,
+            start,
+            end,
+        )
+        for index, (start, end, audio_position) in enumerate(words)
+    ]
 
 
 class RetroSpeechApp:
@@ -410,6 +700,9 @@ class RetroSpeechApp:
         self.custom_options = self.DEFAULT_CUSTOM_OPTIONS.copy()
         self.custom_window = None
         self.ssml_help_window = None
+        self.ssml_reading_window = None
+        self.ssml_reading_text_box = None
+        self.ssml_source_to_display = None
         self.last_preset = "Stephen Hawking (DECtalk)"
         self.active_speech_text = None
         self.speech_word_timings = []
@@ -996,9 +1289,10 @@ class RetroSpeechApp:
             return
 
         settings = self.get_settings()
+        ssml = preset == self.CUSTOM_PRESET and self.custom_options["ssml"]
         self.playback_requested = True
         self.start_background_task(
-            lambda: self.generate_and_play(text, preset, settings),
+            lambda: self.generate_and_play(text, preset, settings, ssml),
             "Generating audio...",
             "Speech finished.",
         )
@@ -1069,7 +1363,7 @@ class RetroSpeechApp:
         else:
             self.status_var.set(done_message)
 
-    def generate_and_play(self, text, preset, settings):
+    def generate_and_play(self, text, preset, settings, ssml=False):
         if self.stop_requested:
             return
         playback_dir = tempfile.TemporaryDirectory(prefix="retro-tts-")
@@ -1085,7 +1379,31 @@ class RetroSpeechApp:
                 return
             with wave.open(normal_path, "rb") as audio:
                 duration_ms = round(audio.getnframes() * 1000 / audio.getframerate())
-            word_timings = build_speech_word_timings(text, duration_ms, settings)
+            if preset == self.WINDOWS_PRESET:
+                word_timings = None
+            else:
+                voice = (
+                    self.custom_voice
+                    if preset == self.CUSTOM_PRESET
+                    else self.ESPEAK_VOICES[preset]
+                )
+                custom_options = (
+                    self.custom_options if preset == self.CUSTOM_PRESET else None
+                )
+                if ssml and "+" in voice:
+                    voice = voice.split("+", 1)[0]
+                word_timings = build_espeak_word_timings(
+                    self.espeak_path,
+                    text,
+                    voice,
+                    settings,
+                    duration_ms,
+                    custom_options,
+                )
+            if not word_timings:
+                word_timings = build_speech_word_timings(
+                    text, duration_ms, settings, ssml=ssml
+                )
             player_ready = threading.Event()
             player_result = {}
             self.root.after(
@@ -1098,6 +1416,7 @@ class RetroSpeechApp:
                     player_ready,
                     text,
                     word_timings,
+                    ssml,
                 ),
             )
             player_ready.wait()
@@ -1136,6 +1455,7 @@ class RetroSpeechApp:
         ready_event,
         text,
         word_timings,
+        ssml,
     ):
         try:
             if self.stop_requested:
@@ -1146,6 +1466,10 @@ class RetroSpeechApp:
                 self.active_speech_text = text
                 self.speech_word_timings = word_timings
                 self.highlighted_word = None
+            if ssml:
+                self.open_ssml_reading_window(text)
+            else:
+                self.close_ssml_reading_window()
             result["player"] = player
             self.playback_started()
             self.monitor_playback()
@@ -1182,6 +1506,54 @@ class RetroSpeechApp:
         if not player.finished.is_set():
             self.root.after(40, self.monitor_playback)
 
+    def open_ssml_reading_window(self, text):
+        display_text, source_to_display = build_ssml_reading_text(text)
+        if (
+            self.ssml_reading_window is None
+            or not self.ssml_reading_window.winfo_exists()
+        ):
+            window = tk.Toplevel(self.root)
+            self.ssml_reading_window = window
+            window.title("Speech reading view")
+            window.geometry("800x520")
+            window.minsize(520, 320)
+            window.transient(self.root)
+            window.protocol("WM_DELETE_WINDOW", self.close_ssml_reading_window)
+
+            frame = ttk.Frame(window, padding=10)
+            frame.pack(fill=tk.BOTH, expand=True)
+            text_box = tk.Text(
+                frame,
+                wrap=tk.WORD,
+                font=("Segoe UI", 13),
+                state=tk.DISABLED,
+            )
+            scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text_box.yview)
+            text_box.configure(yscrollcommand=scrollbar.set)
+            text_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            text_box.tag_configure("speaking_word", background="#ffe680")
+            text_box.tag_raise("speaking_word")
+            self.ssml_reading_text_box = text_box
+
+        text_box = self.ssml_reading_text_box
+        text_box.configure(state=tk.NORMAL)
+        text_box.delete("1.0", tk.END)
+        text_box.insert("1.0", display_text)
+        text_box.tag_remove("speaking_word", "1.0", tk.END)
+        text_box.configure(state=tk.DISABLED)
+        self.ssml_source_to_display = source_to_display
+        self.highlighted_word = None
+        self.ssml_reading_window.lift()
+
+    def close_ssml_reading_window(self):
+        window = self.ssml_reading_window
+        self.ssml_reading_window = None
+        self.ssml_reading_text_box = None
+        self.ssml_source_to_display = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
     def update_speech_highlight(self, position_ms):
         if self.active_speech_text is None:
             return
@@ -1205,15 +1577,32 @@ class RetroSpeechApp:
             return
 
         self.text_box.tag_remove("speaking_word", "1.0", tk.END)
+        if self.ssml_reading_text_box is not None:
+            self.ssml_reading_text_box.tag_remove("speaking_word", "1.0", tk.END)
         self.highlighted_word = word_index
         if word_index is not None:
             _, _, start, end = self.speech_word_timings[word_index]
             start_index = f"1.0+{start}c"
             self.text_box.tag_add("speaking_word", start_index, f"1.0+{end}c")
-            self.text_box.see(start_index)
+            if self.ssml_reading_text_box is None:
+                self.text_box.see(start_index)
+            elif self.ssml_source_to_display is not None:
+                offsets = self.ssml_source_to_display
+                display_start = offsets[min(max(start, 0), len(offsets) - 1)]
+                display_end = offsets[min(max(end, 0), len(offsets) - 1)]
+                if display_start < display_end:
+                    reading_start = f"1.0+{display_start}c"
+                    self.ssml_reading_text_box.tag_add(
+                        "speaking_word",
+                        reading_start,
+                        f"1.0+{display_end}c",
+                    )
+                    self.ssml_reading_text_box.see(reading_start)
 
     def clear_speech_highlight(self):
         self.text_box.tag_remove("speaking_word", "1.0", tk.END)
+        if self.ssml_reading_text_box is not None:
+            self.ssml_reading_text_box.tag_remove("speaking_word", "1.0", tk.END)
         self.highlighted_word = None
 
     def text_content_modified(self, _event=None):
@@ -1310,6 +1699,12 @@ class RetroSpeechApp:
             if preset == self.CUSTOM_PRESET
             else self.ESPEAK_VOICES[preset]
         )
+        if (
+            preset == self.CUSTOM_PRESET
+            and self.custom_options["ssml"]
+            and "+" in voice
+        ):
+            voice = voice.split("+", 1)[0]
         command = [
             self.espeak_path,
             "-v",

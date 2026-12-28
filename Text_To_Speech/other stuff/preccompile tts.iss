@@ -3,7 +3,7 @@
 ; Non-commercial use only.
 
 #define MyAppName "Type To Speech"
-#define MyAppVersion "1.0.01 - Alpha"
+#define MyAppVersion "1.0.02 - beta"
 #define MyAppPublisher "Sight Shift Interactive"
 #define MyAppExeName "TypeToSpeech.exe"
 #define DoubleAmp(Value) StringChange(Value, "&", "&&")
@@ -41,9 +41,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "C:\Users\wyatt\OneDrive\Desktop\tts_exe\dist\TypeToSpeech\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\wyatt\OneDrive\Desktop\tts_exe\dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; NOTE: Don't use "Flags: ignoreversion" on any shared system files.
+Source: "C:\Users\wyatt\OneDrive\Desktop\tts_exe\dist\TypeToSpeech\*"; DestDir: "{app}"; Flags: replacesameversion recursesubdirs createallsubdirs
+
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

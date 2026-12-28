@@ -82,6 +82,8 @@
   ('glob', 'C:\\Python315\\Lib\\glob.py', 'PYMODULE'),
   ('gzip', 'C:\\Python315\\Lib\\gzip.py', 'PYMODULE'),
   ('hashlib', 'C:\\Python315\\Lib\\hashlib.py', 'PYMODULE'),
+  ('html', 'C:\\Python315\\Lib\\html\\__init__.py', 'PYMODULE'),
+  ('html.entities', 'C:\\Python315\\Lib\\html\\entities.py', 'PYMODULE'),
   ('http', 'C:\\Python315\\Lib\\http\\__init__.py', 'PYMODULE'),
   ('http.client', 'C:\\Python315\\Lib\\http\\client.py', 'PYMODULE'),
   ('http.cookiejar', 'C:\\Python315\\Lib\\http\\cookiejar.py', 'PYMODULE'),

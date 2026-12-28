@@ -32,7 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Users/wyatt/OneDrive/Desktop/tts_exe/1435843-200.ico'],
+    icon=['1435843-200.ico'],
 )
 coll = COLLECT(
     exe,
